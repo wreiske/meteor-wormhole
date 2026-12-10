@@ -3,6 +3,7 @@ import { WebApp } from 'meteor/webapp';
 import { randomUUID } from 'crypto';
 import { resolveRequestAuth, checkAccess } from './auth';
 import { invokeMethod } from './invoke';
+import { methodArgs } from './registry';
 import { errorToHttp } from './errors';
 
 /** Per-request caller context, visible to tool handlers via AsyncLocalStorage. */
@@ -125,7 +126,9 @@ export class McpBridge {
   constructor(registry, options) {
     this._registry = registry;
     this._options = options;
-    this._transports = new Map(); // sessionId → { server, transport }
+    this._transports = new Map(); // sessionId → { server, transport, publicOnly }
+    this._serverTools = new WeakMap(); // McpServer → Map<methodName, { config, tool }>
+    this._stopWatching = null;
     this._started = false;
     this._mounted = false;
   }
@@ -138,6 +141,8 @@ export class McpBridge {
   start() {
     if (this._started) return;
     this._started = true;
+    // Keep open sessions in step with expose()/unexpose()
+    this._stopWatching = this._registry.onChange(() => this._syncSessions());
     if (this._mounted) return;
     this._mounted = true;
     const path = this._options.path || '/mcp';
@@ -167,7 +172,15 @@ export class McpBridge {
       }
     }
     this._transports.clear();
+    if (this._stopWatching) this._stopWatching();
+    this._stopWatching = null;
     this._started = false;
+  }
+
+  _syncSessions() {
+    for (const { server, publicOnly } of this._transports.values()) {
+      this._registerToolsOnServer(server, { publicOnly });
+    }
   }
 
   async _handleRequest(req, res) {
@@ -203,7 +216,20 @@ export class McpBridge {
     const sessionId = req.headers['mcp-session-id'];
 
     if (req.method === 'POST') {
-      const body = await parseBody(req);
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (_e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error' },
+          }),
+        );
+        return;
+      }
 
       if (sessionId && this._transports.has(sessionId)) {
         // Existing session
@@ -215,19 +241,19 @@ export class McpBridge {
         await server.connect(transport);
 
         if (transport.sessionId) {
-          this._transports.set(transport.sessionId, { server, transport });
+          this._transports.set(transport.sessionId, { server, transport, publicOnly });
         }
         await transport.handleRequest(req, res, body);
 
         // Store transport after handling (sessionId may be set during handleRequest)
         if (transport.sessionId && !this._transports.has(transport.sessionId)) {
-          this._transports.set(transport.sessionId, { server, transport });
+          this._transports.set(transport.sessionId, { server, transport, publicOnly });
         }
       } else {
-        // Unknown session
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        // Unknown or expired session: 404 tells MCP clients to initialize a new one
+        res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(
-          JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Invalid session' } }),
+          JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' } }),
         );
       }
     } else if (req.method === 'GET') {
@@ -235,7 +261,7 @@ export class McpBridge {
         const entry = this._transports.get(sessionId);
         await entry.transport.handleRequest(req, res);
       } else {
-        res.writeHead(405);
+        res.writeHead(sessionId ? 404 : 405);
         res.end();
       }
     } else if (req.method === 'DELETE') {
@@ -275,29 +301,43 @@ export class McpBridge {
   }
 
   /**
-   * Register the exposed methods as tools on an MCP server.
+   * Register the exposed methods as tools on an MCP server, or bring a server
+   * registered earlier up to date: tools whose registry entry was removed or
+   * replaced are dropped and new entries added (the SDK then sends
+   * `notifications/tools/list_changed` to a connected client).
    * @param {object} mcpServer
    * @param {object} [options]
    * @param {boolean} [options.publicOnly=false] - only register `auth: 'none'` tools
    *   (sessions opened by anonymous callers behind the apiKey gate)
    */
   _registerToolsOnServer(mcpServer, { publicOnly = false } = {}) {
+    let tools = this._serverTools.get(mcpServer);
+    if (!tools) {
+      tools = new Map();
+      this._serverTools.set(mcpServer, tools);
+    }
     const methods = this._registry.getAll();
+    for (const [methodName, { config, tool }] of tools) {
+      if (methods.get(methodName) !== config) {
+        tool?.remove();
+        tools.delete(methodName);
+      }
+    }
 
     for (const [methodName, config] of methods) {
       if (publicOnly && config.auth !== 'none') continue;
+      if (tools.has(methodName)) continue;
       const toolName = sanitizeToolName(methodName);
-      const hasExplicitSchema = !!config.inputSchema;
+      const inputSchema =
+        config.zodInputSchema ||
+        (config.inputSchema ? jsonSchemaToZod(config.inputSchema) : genericInputSchema());
 
-      const inputSchema = hasExplicitSchema
-        ? jsonSchemaToZod(config.inputSchema)
-        : genericInputSchema();
-
-      mcpServer.registerTool(
+      const tool = mcpServer.registerTool(
         toolName,
         {
           description: config.description || `Meteor method: ${methodName}`,
           inputSchema,
+          ...(config.annotations ? { annotations: config.annotations } : {}),
         },
         async (params) => {
           const ctx = currentRequest.get() || { req: null, auth: { kind: 'none', userId: null } };
@@ -329,9 +369,9 @@ export class McpBridge {
                 auth: ctx.auth,
               });
             }
-            // Explicit schema: pass the params object as a single argument.
-            // Generic mode: spread the args array.
-            const args = hasExplicitSchema ? [params] : params.args || [];
+            // `params` was validated against this registration's schema, so map
+            // it with the same entry
+            const args = methodArgs(config, params);
             const result = await invokeMethod(methodName, args, { userId, req: ctx.req });
             return {
               content: [{ type: 'text', text: JSON.stringify(result ?? null) }],
@@ -346,6 +386,7 @@ export class McpBridge {
           }
         },
       );
+      tools.set(methodName, { config, tool });
     }
   }
 

@@ -34,7 +34,11 @@ declare module 'meteor/wreiske:meteor-wormhole' {
 
   interface MethodRegistryEntry {
     description: string;
+    /** JSON Schema (derived from `zodInputSchema` when one was given). */
     inputSchema: object | null;
+    zodInputSchema: object | null;
+    toArgs: ((params: any) => unknown[]) | null;
+    annotations: Record<string, unknown> | null;
     outputSchema: object | null;
     auth: AuthPolicy;
     registeredAt: number;
@@ -91,7 +95,12 @@ declare module 'meteor/wreiske:meteor-wormhole' {
 
   interface ExposeOptions {
     description?: string;
+    /** JSON Schema, or a Zod schema that MCP and REST callers are validated (and transformed) with. */
     inputSchema?: object;
+    /** Map the validated params object to the method's positional arguments. */
+    toArgs?: (params: any) => unknown[];
+    /** MCP tool annotations, e.g. `{ readOnlyHint: true }`. */
+    annotations?: Record<string, unknown>;
     outputSchema?: object;
     /** 'required' = signed-in user only, 'optional' (default), 'none' = always anonymous (login methods). */
     auth?: AuthPolicy;

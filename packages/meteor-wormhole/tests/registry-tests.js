@@ -300,3 +300,22 @@ Tinytest.add('Registry - register stores auth policy with optional default', fun
   test.throws(() => registry.register('e', { auth: null }), /Invalid auth policy/);
   test.throws(() => registry.register('f', { auth: false }), /Invalid auth policy/);
 });
+
+Tinytest.add('Registry - a Zod inputSchema is kept and its JSON Schema derived', function (test) {
+  const { z } = Npm.require('zod');
+  const reg = new MethodRegistry();
+  const schema = z.object({ status: z.enum(['open', 'done']), note: z.string().nullable() });
+  const toArgs = ({ status }) => [status];
+  reg.register('zod.method', { inputSchema: schema, toArgs, annotations: { readOnlyHint: true } });
+
+  const entry = reg.get('zod.method');
+  test.equal(entry.zodInputSchema, schema);
+  test.equal(entry.inputSchema.properties.status.enum, ['open', 'done']);
+  test.equal(entry.toArgs, toArgs);
+  test.equal(entry.annotations, { readOnlyHint: true });
+});
+
+Tinytest.add('Registry - toArgs must be a function', function (test) {
+  const reg = new MethodRegistry();
+  test.throws(() => reg.register('bad.toArgs', { toArgs: 'nope' }), /toArgs/);
+});

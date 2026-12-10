@@ -730,3 +730,43 @@ Tinytest.addAsync(
     }
   },
 );
+
+Meteor.methods({
+  'restTest.positional'(status, count) {
+    return { status, count };
+  },
+});
+
+Tinytest.addAsync(
+  'RestBridge - a Zod inputSchema validates the body and toArgs maps it',
+  async function (test) {
+    const { z } = Npm.require('zod');
+    const registry = freshRegistry();
+    registry.register('restTest.positional', {
+      inputSchema: z.object({
+        status: z.enum(['open', 'done']),
+        count: z.coerce.number().default(1),
+      }),
+      toArgs: ({ status, count }) => [status, count],
+    });
+    const bridge = new RestBridge(registry, { restPath: '/test-rest-zod' });
+    bridge.start();
+
+    try {
+      const ok = await post('/test-rest-zod/restTest_positional', { body: { status: 'done' } });
+      test.equal(ok.status, 200);
+      test.equal(ok.body.result, { status: 'done', count: 1 });
+
+      const bad = await post('/test-rest-zod/restTest_positional', { body: { status: 'later' } });
+      test.equal(bad.status, 400);
+      test.equal(bad.body.error, 'validation-error');
+      test.matches(bad.body.reason, /^status: /);
+
+      const spec = await (await fetch(`${BASE_URL}/test-rest-zod/openapi.json`)).json();
+      const body = spec.paths['/restTest_positional'].post.requestBody.content['application/json'];
+      test.equal(body.schema.properties.status.enum, ['open', 'done']);
+    } finally {
+      bridge.stop();
+    }
+  },
+);

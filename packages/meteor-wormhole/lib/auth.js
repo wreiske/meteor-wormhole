@@ -114,7 +114,9 @@ export function createAccountsTokenResolver(deps = {}) {
  *
  * Result kinds:
  *   'apiKey'  – Bearer token matched the configured apiKey (service caller)
- *   'session' – Bearer token resolved to a user id
+ *   'session' – Bearer token resolved to a user id, or a custom `resolveUser`
+ *               returned one for a request without a Bearer token (cookies,
+ *               local-only tools)
  *   'invalid' – Bearer token present but matched nothing
  *   'none'    – no credentials presented
  *
@@ -127,31 +129,37 @@ export function createAccountsTokenResolver(deps = {}) {
  */
 export async function resolveRequestAuth(req, options = {}) {
   const token = extractBearer(req);
-  if (!token) return { kind: 'none', userId: null, token: null };
+  const auth = options.auth && options.auth.enabled ? options.auth : null;
+  if (!token) {
+    const userId = auth && auth.resolveUser ? await resolveOrNull(auth.resolveUser, req) : null;
+    return userId
+      ? { kind: 'session', userId, token: null }
+      : { kind: 'none', userId: null, token: null };
+  }
 
   if (options.apiKey && token === options.apiKey) {
     return { kind: 'apiKey', userId: null, token };
   }
 
-  const auth = options.auth && options.auth.enabled ? options.auth : null;
   if (!auth) return { kind: 'invalid', userId: null, token };
 
-  let userId = null;
+  const userId = auth.resolveUser
+    ? await resolveOrNull(auth.resolveUser, req)
+    : options.tokenResolver
+      ? await resolveOrNull(options.tokenResolver, token)
+      : null;
+  return userId ? { kind: 'session', userId, token } : { kind: 'invalid', userId: null, token };
+}
+
+/** A resolver's user id, or null when it returns none or throws. */
+async function resolveOrNull(resolver, input) {
   try {
-    if (auth.resolveUser) {
-      userId = await auth.resolveUser(req);
-    } else if (options.tokenResolver) {
-      userId = await options.tokenResolver(token);
-    }
+    const userId = await resolver(input);
+    return typeof userId === 'string' && userId.length > 0 ? userId : null;
   } catch (err) {
     console.error('[Wormhole] auth resolver threw:', err);
-    userId = null;
+    return null;
   }
-
-  if (typeof userId === 'string' && userId.length > 0) {
-    return { kind: 'session', userId, token };
-  }
-  return { kind: 'invalid', userId: null, token };
 }
 
 /**

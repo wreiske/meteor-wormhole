@@ -134,12 +134,37 @@ Wormhole.expose('todos.add', {
 
 #### Parameters
 
-| Parameter              | Type     | Description                                                                                       |
-| ---------------------- | -------- | ------------------------------------------------------------------------------------------------- |
-| `methodName`           | `string` | The exact Meteor method name (e.g., `'todos.add'`).                                               |
-| `options.description`  | `string` | Human-readable description. Used in MCP tool listings and OpenAPI spec.                           |
-| `options.inputSchema`  | `object` | JSON Schema defining expected input parameters.                                                   |
-| `options.outputSchema` | `object` | JSON Schema for the return value. Used in OpenAPI spec. REST wraps this in `{ result: <value> }`. |
+| Parameter              | Type       | Description                                                                                       |
+| ---------------------- | ---------- | ------------------------------------------------------------------------------------------------- |
+| `methodName`           | `string`   | The exact Meteor method name (e.g., `'todos.add'`).                                               |
+| `options.description`  | `string`   | Human-readable description. Used in MCP tool listings and OpenAPI spec.                           |
+| `options.inputSchema`  | `object`   | JSON Schema or Zod schema defining expected input parameters.                                     |
+| `options.toArgs`       | `function` | `(params) => unknown[]`: maps the validated params to the method's positional arguments.          |
+| `options.annotations`  | `object`   | MCP tool annotations, e.g. `{ readOnlyHint: true }`.                                              |
+| `options.outputSchema` | `object`   | JSON Schema for the return value. Used in OpenAPI spec. REST wraps this in `{ result: <value> }`. |
+
+#### Zod schemas and positional methods
+
+The built-in JSON Schema conversion covers flat types only: enums, nullable fields, defaults and open objects are lost. Pass a Zod schema instead and MCP and REST callers are validated with it as written, transforms included; the OpenAPI spec and tool listing use its derived JSON Schema. `toArgs` lets an existing positional method take named parameters:
+
+```js
+import { z } from 'zod';
+
+Wormhole.expose('todos.setStatus', {
+  description: 'Set the status of a todo',
+  inputSchema: z.object({
+    todoId: z.string(),
+    status: z.enum(['open', 'done']),
+    dueAt: z.iso
+      .datetime()
+      .transform((value) => new Date(value))
+      .nullable(),
+  }),
+  // Meteor.methods({ 'todos.setStatus'(todoId, status, dueAt) { ... } })
+  toArgs: ({ todoId, status, dueAt }) => [todoId, status, dueAt],
+  annotations: { readOnlyHint: false },
+});
+```
 
 ### `Wormhole.unexpose(methodName)`
 
@@ -203,8 +228,11 @@ With API key authentication:
 
 When an MCP client calls a tool:
 
+- **With `toArgs`**: Its result is spread as positional arguments.
 - **With `inputSchema`**: The entire params object is passed as a single argument to the Meteor method.
 - **Without `inputSchema`**: The `args` array is spread as positional arguments.
+
+A request with an unknown or expired `mcp-session-id` gets `404`, so clients start a new session (for example after a server restart).
 
 Errors from Meteor methods are returned as MCP error content:
 
@@ -419,6 +447,10 @@ Wormhole.init({
   },
 });
 ```
+
+A custom resolver also runs for requests without a Bearer token, so it can read a session cookie or,
+for a local-only tool, return a fixed service user. A request it resolves no user for stays anonymous
+(`401` only for an invalid Bearer token).
 
 #### Per-method policy (`expose(name, { auth })`)
 
