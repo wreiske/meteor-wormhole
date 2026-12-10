@@ -4,6 +4,7 @@ import { sanitizeToolName } from './mcp-bridge';
 import { generateOpenApiSpec } from './openapi';
 import { resolveRequestAuth, checkAccess } from './auth';
 import { invokeMethod } from './invoke';
+import { methodArgs } from './registry';
 import { errorToHttp } from './errors';
 
 /** Maximum allowed request body size in bytes (1 MB). */
@@ -391,16 +392,20 @@ export class RestBridge {
         await this._options.onBeforeInvoke({ req, methodName, userId, auth });
       }
 
-      let args;
-      if (config.inputSchema) {
-        // Pass the entire body as a single argument (explicit schema mode)
-        args = [body || {}];
-      } else {
-        // Generic mode: spread the args array
-        args = (body && body.args) || [];
+      let params = body || {};
+      if (config.zodInputSchema) {
+        const parsed = await config.zodInputSchema.safeParseAsync(params);
+        if (!parsed.success) {
+          const message = parsed.error.issues
+            .map((issue) => `${issue.path.join('.') || '(body)'}: ${issue.message}`)
+            .join('; ');
+          sendJson(res, 400, { error: 'validation-error', reason: message, message });
+          return;
+        }
+        params = parsed.data;
       }
 
-      const result = await invokeMethod(methodName, args, { userId, req });
+      const result = await invokeMethod(methodName, methodArgs(config, params), { userId, req });
       sendJson(res, 200, { result: result ?? null });
     } catch (error) {
       const { status, body: errBody } = errorToHttp(error, {

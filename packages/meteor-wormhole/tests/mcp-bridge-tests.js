@@ -1,3 +1,4 @@
+import { Meteor } from 'meteor/meteor';
 import { Tinytest } from 'meteor/tinytest';
 import {
   sanitizeToolName,
@@ -353,5 +354,146 @@ Tinytest.addAsync(
     const gone = await handler({ args: [] });
     test.isTrue(gone.isError);
     test.matches(gone.content[0].text, /not-found/);
+  },
+);
+
+Meteor.methods({
+  'mcpZod.positional'(status, dueAt) {
+    return { status, dueAtIsDate: dueAt instanceof Date };
+  },
+});
+
+Tinytest.addAsync(
+  'McpBridge - a Zod inputSchema reaches the SDK as-is and toArgs maps params',
+  async function (test) {
+    const { z } = Npm.require('zod');
+    const registry = new MethodRegistry();
+    const schema = z.object({
+      status: z.enum(['open', 'done']),
+      dueAt: z.iso.datetime().transform((value) => new Date(value)),
+    });
+    registry.register('mcpZod.positional', {
+      inputSchema: schema,
+      toArgs: ({ status, dueAt }) => [status, dueAt],
+      annotations: { readOnlyHint: true },
+    });
+    const bridge = new McpBridge(registry, { apiKey: null, name: 't', version: '1' });
+    const registered = {};
+    bridge._registerToolsOnServer({
+      registerTool(name, meta, handler) {
+        registered[name] = { meta, handler };
+      },
+    });
+
+    const { meta, handler } = registered.mcpZod_positional;
+    test.equal(meta.inputSchema, schema);
+    test.equal(meta.annotations, { readOnlyHint: true });
+
+    // The SDK hands the handler parsed params, transforms applied
+    const result = await handler(schema.parse({ status: 'done', dueAt: '2026-01-01T00:00:00Z' }));
+    test.isFalse(result.isError);
+    test.equal(JSON.parse(result.content[0].text), { status: 'done', dueAtIsDate: true });
+  },
+);
+
+Tinytest.addAsync('McpBridge - an unknown session id gets 404', async function (test) {
+  const registry = new MethodRegistry();
+  const bridge = new McpBridge(registry, { path: '/test-mcp-404', name: 't', version: '1' });
+  bridge.start();
+  try {
+    const base = Meteor.absoluteUrl().replace(/\/$/, '');
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'mcp-session-id': 'expired',
+    };
+    const post = await fetch(`${base}/test-mcp-404`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    test.equal(post.status, 404);
+    const get = await fetch(`${base}/test-mcp-404`, { headers });
+    test.equal(get.status, 404);
+  } finally {
+    bridge.stop();
+  }
+});
+
+Tinytest.add('McpBridge - re-registering a server follows registry changes', function (test) {
+  const registry = new MethodRegistry();
+  registry.register('mcpSync.kept');
+  registry.register('mcpSync.dropped');
+  const bridge = new McpBridge(registry, { apiKey: null, name: 't', version: '1' });
+  const live = new Map();
+  const server = {
+    registerTool(name, meta) {
+      live.set(name, meta);
+      return { remove: () => live.delete(name) };
+    },
+  };
+  bridge._registerToolsOnServer(server);
+  const kept = live.get('mcpSync_kept');
+
+  registry.unregister('mcpSync.dropped');
+  registry.register('mcpSync.added');
+  bridge._registerToolsOnServer(server);
+  test.equal([...live.keys()].sort(), ['mcpSync_added', 'mcpSync_kept']);
+  test.isTrue(live.get('mcpSync_kept') === kept, 'unchanged tools are not re-registered');
+
+  registry.register('mcpSync.kept', { description: 'Updated' });
+  bridge._registerToolsOnServer(server);
+  test.equal(live.get('mcpSync_kept').description, 'Updated');
+});
+
+Tinytest.addAsync(
+  'McpBridge - open sessions see exposed tools; malformed JSON gets a parse error',
+  async function (test) {
+    const registry = new MethodRegistry();
+    // The SDK answers tools/list only once a server has a tool
+    registry.register('mcpSync.early');
+    const bridge = new McpBridge(registry, { path: '/test-mcp-sync', name: 't', version: '1' });
+    bridge.start();
+    const url = `${Meteor.absoluteUrl().replace(/\/$/, '')}/test-mcp-sync`;
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    let id = 0;
+    const rpc = async (method, params, session) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: session ? { ...headers, 'mcp-session-id': session } : headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+      });
+      const text = await res.text();
+      const data = text.startsWith('event:')
+        ? text
+            .split('\n')
+            .find((line) => line.startsWith('data: '))
+            .slice(6)
+        : text;
+      return { session: res.headers.get('mcp-session-id'), body: JSON.parse(data) };
+    };
+    try {
+      const { session } = await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'test', version: '1' },
+      });
+      const names = async () =>
+        (await rpc('tools/list', {}, session)).body.result.tools.map((tool) => tool.name).sort();
+      test.equal(await names(), ['mcpSync_early']);
+
+      registry.register('mcpSync.late');
+      registry.unregister('mcpSync.early');
+      test.equal(await names(), ['mcpSync_late']);
+
+      const malformed = await fetch(url, { method: 'POST', headers, body: '{' });
+      test.equal(malformed.status, 400);
+      test.equal((await malformed.json()).error.code, -32700);
+    } finally {
+      bridge.stop();
+    }
   },
 );

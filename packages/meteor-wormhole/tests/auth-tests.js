@@ -299,3 +299,22 @@ Tinytest.add(
     test.equal(checkAccess(INVALID, 'none', { apiKey: 'svc' }).status, 401);
   },
 );
+
+Tinytest.addAsync(
+  'Auth - a custom resolveUser also runs for requests without a Bearer token',
+  async function (test) {
+    const options = {
+      apiKey: null,
+      auth: { enabled: true, resolveUser: async () => 'local-user' },
+    };
+    const resolved = await resolveRequestAuth(req({}), options);
+    test.equal(resolved, { kind: 'session', userId: 'local-user', token: null });
+
+    // A resolver with no user for the request leaves the caller anonymous, not invalid
+    const none = await resolveRequestAuth(req({}), {
+      apiKey: null,
+      auth: { enabled: true, resolveUser: async () => null },
+    });
+    test.equal(none.kind, 'none');
+  },
+);
